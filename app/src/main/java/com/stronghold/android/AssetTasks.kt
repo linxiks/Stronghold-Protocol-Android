@@ -24,7 +24,7 @@ import java.util.zip.ZipOutputStream
 import kotlin.concurrent.thread
 import kotlin.random.Random
 
-internal enum class TaskKind { DOWNLOAD, UPDATE, CHECK, EXPORT }
+internal enum class TaskKind { DOWNLOAD, UPDATE, CHECK, EXPORT, INDEX }
 
 internal sealed interface TaskState {
     data object Idle : TaskState
@@ -104,16 +104,19 @@ internal object AssetTasks {
         thread(name = "Stronghold-AssetsCancel") { connections.toList().forEach { it.disconnect() } }
     }
 
-    fun startDownload(context: Context, force: Boolean): Boolean {
+    fun startDownload(context: Context, force: Boolean, includeArt: Boolean = false): Boolean {
         val app = context.applicationContext
         return start(TaskKind.DOWNLOAD) {
             val store = AssetStore(app)
             val index = AssetIndex.get(app)
             val ledger = store.readLedger()
+            val changed = store.lastCheck()?.changed.orEmpty().toHashSet()
             // 资源包里的副本同样算"已有"：导入过的那部分不会再下一遍。
             val pack = store.importSource()
             val targets = try {
-                if (force) index.files else index.files.filter { needsDownload(store.filesRoot, it, ledger, pack) }
+                if (force) index.files else index.files.filter { file ->
+                    file.rel in changed || file.availableBytes(store.filesRoot, ledger[file.rel], pack) == 0L
+                }
             } finally {
                 pack?.close()
             }
@@ -123,8 +126,13 @@ internal object AssetTasks {
             when {
                 cancelled.get() -> TaskState.Finished(TaskKind.DOWNLOAD, false, "已取消，已下载的文件会保留")
                 result.failed > 0 ->
-                    TaskState.Finished(TaskKind.DOWNLOAD, false, "下载结束：${result.failed} 个文件失败，可点「继续下载」重试")
-                else -> TaskState.Finished(TaskKind.DOWNLOAD, true, "下载完成：${targets.size} 个文件")
+                    TaskState.Finished(TaskKind.DOWNLOAD, false, "下载结束：${result.failed} 个文件失败，可点「补齐基础资源」重试")
+                else -> {
+                    if (includeArt && LocalArt.status(app).phase != LocalArt.Phase.INSTALLED) {
+                        check(LocalArt.start(app)) { "美术包任务正在运行" }
+                    }
+                    TaskState.Finished(TaskKind.DOWNLOAD, true, "基础资源已补齐，本次下载 ${targets.size} 个文件")
+                }
             }
         }
     }
@@ -138,18 +146,39 @@ internal object AssetTasks {
             insufficientSpace(app, TaskKind.UPDATE, targets)?.let { return@start it }
             val result = downloadAll(TaskKind.UPDATE, store, store.readLedger(), targets)
             normalizeAtlases(store.filesRoot, index)
-            store.lastCheck()?.let { check ->
-                store.saveCheck(
-                    check.copy(
-                        changed = check.changed.filterNot(result.succeeded::contains),
-                        added = check.added.filterNot(result.succeeded::contains),
-                    ),
-                )
-            }
             when {
                 cancelled.get() -> TaskState.Finished(TaskKind.UPDATE, false, "已取消，已下载的文件会保留")
                 result.failed > 0 -> TaskState.Finished(TaskKind.UPDATE, false, "更新结束：${result.failed} 个文件失败")
                 else -> TaskState.Finished(TaskKind.UPDATE, true, "更新完成：${result.succeeded.size} 个文件")
+            }
+        }
+    }
+
+    fun startIndexUpdate(context: Context): Boolean {
+        val app = context.applicationContext
+        return start(TaskKind.INDEX) {
+            val url = "https://github.com/linxiks/Stronghold-Protocol-Android/releases/download/v${BuildConfig.UPSTREAM_VERSION}/asset-index.json"
+            val connection = openConnection(url, "GET")
+            try {
+                if (!track(connection)) return@start TaskState.Finished(TaskKind.INDEX, false, "已取消")
+                check(connection.responseCode == 200) { "索引下载失败 HTTP ${connection.responseCode}" }
+                val text = connection.inputStream.bufferedReader().use { reader ->
+                    val buffer = CharArray(8192)
+                    buildString {
+                        while (!cancelled.get()) {
+                            val n = reader.read(buffer)
+                            if (n < 0) break
+                            require(length + n <= 12 * 1024 * 1024) { "索引过大" }
+                            append(buffer, 0, n)
+                        }
+                    }
+                }
+                if (cancelled.get()) return@start TaskState.Finished(TaskKind.INDEX, false, "已取消")
+                val count = AssetIndex.updateSources(app, text)
+                TaskState.Finished(TaskKind.INDEX, true, "索引已同步，较内置索引修正 $count 项")
+            } finally {
+                connections -= connection
+                connection.disconnect()
             }
         }
     }
@@ -193,11 +222,6 @@ internal object AssetTasks {
             added += file.rel
             return null
         }
-        val sources = when {
-            file.urls.firstOrNull()?.startsWith("data:") == true -> file.urls
-            entry != null -> listOfNotNull(entry.url, mirrorUrl(entry.url))
-            else -> file.urls.flatMap { listOfNotNull(it, mirrorUrl(it)) }
-        }
         val expected = when {
             entry != null -> entry.bytes
             // atlas 在资源包里是改写后的版本，只能和上游记录的原始大小比较。
@@ -205,7 +229,7 @@ internal object AssetTasks {
             local > 0L -> local
             else -> packed
         }
-        return CheckItem(file.rel, sources, entry?.etag, expected, entry?.url)
+        return CheckItem(file.rel, file.urls, entry?.etag, expected, entry?.url)
     }
 
     /**
@@ -370,21 +394,6 @@ internal object AssetTasks {
 
     private class DownloadResult(val succeeded: Set<String>, val failed: Int)
 
-    /**
-     * 该文件是否需要下载：下载目录里有与账本一致的副本就不用；否则资源包里的副本也算数
-     * （导入过的文件不必重下）。atlas 改写后大小会变，改为校验内容。
-     */
-    private fun needsDownload(root: File, file: AssetFile, ledger: Map<String, LedgerEntry>, pack: AssetSource?): Boolean {
-        val target = File(root, file.rel)
-        val length = target.length()
-        if (!target.isFile || length == 0L) {
-            return (pack?.size(file.rel) ?: -1L) <= 0L
-        }
-        val entry = ledger[file.rel] ?: return true
-        if (entry.bytes == length) return false
-        return !(file.kind == AssetKind.ATLAS && isValidPayload(AssetKind.ATLAS, target.readBytes()))
-    }
-
     private fun insufficientSpace(context: Context, kind: TaskKind, targets: List<AssetFile>): TaskState.Finished? {
         val needed = targets.sumOf { it.bytes ?: 0L }
         val usable = context.filesDir.usableSpace
@@ -427,6 +436,14 @@ internal object AssetTasks {
             progress.report()
         }
         store.writeLedger(ledger)
+        store.lastCheck()?.let { check ->
+            store.saveCheck(
+                check.copy(
+                    changed = check.changed.filterNot(succeeded::contains),
+                    added = check.added.filterNot(succeeded::contains),
+                ),
+            )
+        }
         progress.report(force = true)
         return DownloadResult(succeeded, progress.failed.get())
     }
@@ -434,47 +451,45 @@ internal object AssetTasks {
     /** 成功时返回账本记录；所有来源都失败（404 或出错）时返回 null。 */
     private fun fetchFile(file: AssetFile, root: File): LedgerEntry? {
         var lastError: String? = null
-        for (url in file.urls) {
-            if (url.startsWith("data:")) {
-                val body = dataUrlBytes(url)
+        for (src in file.urls) {
+            if (src.startsWith("data:")) {
+                val body = dataUrlBytes(src)
                 if (body == null || !isValidPayload(file.kind, body)) {
                     lastError = "invalid data URL payload"
                     continue
                 }
                 if (!writeAtomically(File(root, file.rel), body)) return null
-                return LedgerEntry(url, null, body.size.toLong())
+                return LedgerEntry(src, null, body.size.toLong())
             }
-            for (src in listOfNotNull(url, mirrorUrl(url))) {
-                for (attempt in 1..DOWNLOAD_ATTEMPTS) {
-                    if (cancelled.get()) return null
-                    val connection = openConnection(src, "GET")
-                    try {
-                        if (!track(connection)) return null
-                        val code = connection.responseCode
-                        if (code == 404 || code == 410) break
-                        if (code !in 200..299) {
-                            lastError = "HTTP $code"
+            for (attempt in 1..DOWNLOAD_ATTEMPTS) {
+                if (cancelled.get()) return null
+                val connection = openConnection(src, "GET")
+                try {
+                    if (!track(connection)) return null
+                    val code = connection.responseCode
+                    if (code == 404 || code == 410) break
+                    if (code !in 200..299) {
+                        lastError = "HTTP $code"
+                    } else {
+                        val body = connection.inputStream.use { it.readBytes() }
+                        val expected = connection.contentLengthLong
+                        if (expected > 0 && expected != body.size.toLong()) {
+                            lastError = "truncated body ${body.size}/$expected"
+                        } else if (!isValidPayload(file.kind, body)) {
+                            lastError = "invalid ${file.kind} payload (${body.size} B)"
                         } else {
-                            val body = connection.inputStream.use { it.readBytes() }
-                            val expected = connection.contentLengthLong
-                            if (expected > 0 && expected != body.size.toLong()) {
-                                lastError = "truncated body ${body.size}/$expected"
-                            } else if (!isValidPayload(file.kind, body)) {
-                                lastError = "invalid ${file.kind} payload (${body.size} B)"
-                            } else {
-                                if (!writeAtomically(File(root, file.rel), body)) return null
-                                return LedgerEntry(src, connection.getHeaderField("ETag"), body.size.toLong())
-                            }
+                            if (!writeAtomically(File(root, file.rel), body)) return null
+                            return LedgerEntry(src, connection.getHeaderField("ETag"), body.size.toLong())
                         }
-                    } catch (e: IOException) {
-                        if (cancelled.get()) return null
-                        lastError = e.message ?: e.javaClass.simpleName
-                    } finally {
-                        connections -= connection
-                        connection.disconnect()
                     }
-                    if (attempt < DOWNLOAD_ATTEMPTS) backoff(attempt)
+                } catch (e: IOException) {
+                    if (cancelled.get()) return null
+                    lastError = e.message ?: e.javaClass.simpleName
+                } finally {
+                    connections -= connection
+                    connection.disconnect()
                 }
+                if (attempt < DOWNLOAD_ATTEMPTS) backoff(attempt)
             }
         }
         Log.w(TAG, "Download failed: ${file.rel}: ${lastError ?: "not found (404) on all sources"}")
@@ -596,7 +611,7 @@ internal object AssetTasks {
             var sourceError = true
             for (attempt in 1..CHECK_ATTEMPTS) {
                 if (cancelled.get()) return Verdict.FAILED
-                val connection = openConnection(src, "HEAD", item.etag)
+                val connection = openConnection(src, "HEAD", item.etag.takeIf { src == item.previousUrl })
                 try {
                     if (!track(connection)) return Verdict.FAILED
                     val code = connection.responseCode
@@ -624,7 +639,7 @@ internal object AssetTasks {
 
     private fun judge(item: CheckItem, connection: HttpURLConnection): Verdict {
         val length = connection.contentLengthLong
-        if (item.etag != null) {
+        if (item.etag != null && connection.url.toString() == item.previousUrl) {
             val etag = connection.getHeaderField("ETag")
             if (!etag.isNullOrEmpty()) return if (etag == item.etag) Verdict.UNCHANGED else Verdict.CHANGED
         }

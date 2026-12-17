@@ -15,11 +15,8 @@
 // Content-Length and corrected where it differs. Ledger/plan values survive only as the fallback for URLs that do not
 // answer; a file that has neither and does not answer keeps `bytes` undefined.
 //
-// Missing URLs: every /assets/<rel> the manifest references should end up in `files`. Two offline gaps used to open up
-// and are closed here — the plan inputs v0.2.0 added (dataExtras / localTokenSpines, see the buildPlan call) and the
-// extra Spine atlas pages the model index does not list (see addExtraAtlasPages). Whatever still has no URL is reported
-// and written to the index's `missing` field, left out of `files` so the client falls back to the network for that
-// path; STRONGHOLD_ASSET_INDEX_STRICT=1 turns it back into a hard failure for local runs.
+// The plan covers all registered versions. Resolve extra atlas pages and manifest sound effects
+// before reporting missing URLs. Release builds require STRONGHOLD_ASSET_INDEX_STRICT=1.
 //
 // Usage: node tools/build-asset-index.mjs <upstreamRoot> <outFile>
 // Output: {"version":1,"manifestHash":…,"files":[{"rel","urls","kind","bytes"?,"pma"?}]}
@@ -36,17 +33,15 @@ async function main(argv) {
   const root = resolve(argv[0]);
   const out = resolve(argv[1]);
   const load = (name) => import(pathToFileURL(join(root, 'tools/assets', `${name}.mjs`)).href);
-  const [planM, manifestM, cacheM, audioM, spineM, formatsM, sourcesM, atlasM, statsM, fetchM] = await Promise.all([
+  const [planM, manifestM, cacheM, audioM, spineM, formatsM, sourcesM, atlasM, statsM, versionsM] = await Promise.all([
     ...['plan', 'manifest', 'cache', 'audio', 'spine', 'formats', 'sources', 'atlas'].map(load),
     load('stats-template'),
-    // dataExtras 住在 fetch-assets.mjs（它只在被当作脚本运行时才执行 main），补位与自选编队的干员、
-    // 召唤物和模组图标都由它给出，直接复用以免把那段规则复制一份。
-    import(pathToFileURL(join(root, 'tools/fetch-assets.mjs')).href),
+    load('versions'),
   ]);
   const [{ buildPlan, charModesFromIndex }, { collectLeaves }, { loadIndexes }, { indexAudio }, { loadLocalSpines, LOCAL_ENEMY_SPINES_FILE, LOCAL_TOKEN_SPINES_FILE }, { kindOf }, { mirrorUrl, safeName, urlDir }] =
     [planM, manifestM, cacheM, audioM, spineM, formatsM, sourcesM];
   const { atlasInfo } = atlasM;
-  const { dataExtras } = fetchM;
+  const { versionAssetData, presentationUnion, versionAudioData, seasonMusicSpec } = versionsM;
   const { statsTemplateJobs } = statsM;
   const readJson = async (rel) => JSON.parse(await readFile(join(root, rel), 'utf8'));
 
@@ -63,14 +58,14 @@ async function main(argv) {
   } catch (e) {
     throw new Error(`${e?.message || e} — run "node tools/setup.mjs" in Stronghold-Protocol first`);
   }
-  const audio = indexAudio(indexes.audioData);
-  const [dataEnemies, dataTokens, dataBosses, dataBackups, dataChess] = await Promise.all(
-    ['data/enemies.json', 'data/tokens.json', 'data/bosses.json', 'data/backups.json', 'data/chess.json']
-      .map((f) => readJson(f).catch(() => null)));
+  const audioData = versionAudioData(root, indexes.audioData);
+  const audio = indexAudio(audioData);
+  const versionSets = versionAssetData(root);
+  const all = presentationUnion(versionSets);
   const extraHandbook = {};
-  for (const b of Object.values(dataBosses || {})) if (b?.enemyKey && typeof b.handbookId === 'string') extraHandbook[b.enemyKey] = b.handbookId;
-  // 补位与自选编队（v0.2.0）把自己的干员、召唤物和模组图标带进计划；与上游 fetch-assets.mjs 读同一份数据。
-  const extras = dataExtras(dataBackups, dataChess);
+  for (const data of versionSets) for (const boss of Object.values(data.bosses || {})) {
+    if (boss?.enemyKey && typeof boss.handbookId === 'string') extraHandbook[boss.enemyKey] ??= boss.handbookId;
+  }
   const localEnemySpines = await loadLocalSpines(join(root, LOCAL_ENEMY_SPINES_FILE));
   const localTokenSpines = await loadLocalSpines(join(root, LOCAL_TOKEN_SPINES_FILE));
   const statsTemplate = await statsTemplateJobs(root, { offline: true, log: () => {} });
@@ -84,13 +79,17 @@ async function main(argv) {
     // (audio/voice/**)，不传这两个参数时 plan 里没有 voice 的 URL，这些文件会落进下面的 missing
     // 而从下载列表消失。voiceSlots 保持默认（plan.mjs 的 VOICE_BATTLE_SLOTS，即实战可播的槽位）。
     charword: indexes.charword, voiceLang: 'cn', optionalVoice: true,
-    extraEnemyIds: Object.keys(dataEnemies || {}),
-    extraTokenIds: [...Object.keys(dataTokens || {}), ...extras.tokenIds],
+    extraEnemyIds: Object.keys(all.enemies),
+    extraTokenIds: Object.keys(all.tokens),
     extraHandbook,
     localEnemySpines,
     localTokenSpines,
-    extraOperators: extras.extraOperators,
-    moduleTypes: extras.moduleTypes,
+    extraOperators: all.operators,
+    extraBands: all.bands,
+    extraItems: all.items,
+    extraBonds: all.bonds,
+    moduleTypes: all.moduleTypes,
+    seasonMusic: seasonMusicSpec(root),
     statsTemplate,
     charModes,
   });
@@ -124,6 +123,18 @@ async function main(argv) {
   };
   walk(manifest);
 
+  // 技能模式会影响计划选取的音效。仅补清单引用且在上游音效库中确实存在的条目。
+  for (const bank of audioData.soundFXBanks) {
+    for (const sound of bank.sounds || []) {
+      const path = audioM.assetToPath(sound.asset);
+      if (!path) continue;
+      const rel = 'audio/sfx/' + path.split('/').map(safeName).join('/');
+      if (rels.has(rel) && !planned.has(rel)) {
+        addAlt({ rel, urls: [sourcesM.joinUrl(sourcesM.RAW.aa2voice, path)] });
+      }
+    }
+  }
+
   const ledger = await readJson('.cache/assets-ledger.json').then((j) => j?.files || {}).catch(() => ({}));
   const files = [];
   const missing = [];
@@ -134,15 +145,15 @@ async function main(argv) {
     if (typeof led?.url === 'string' && !urls.includes(led.url)) urls.push(led.url);
     if (!urls.length) { missing.push(rel); continue; }
     const kind = kindOf(rel);
-    const file = { rel, urls, kind: KINDS.has(kind) ? kind : 'other' };
+    const candidates = [...new Set(urls.flatMap(url => [url, mirrorUrl(url)]).filter(Boolean))];
+    const file = { rel, urls: candidates, kind: KINDS.has(kind) ? kind : 'other' };
     const bytes = Number.isFinite(led?.bytes) && led.bytes > 0 ? led.bytes : p?.bytes;
     if (bytes) file.bytes = bytes;
     if (file.kind === 'atlas' && pma.get(rel) === true) file.pma = true;
     files.push(file);
   }
   // 正常情况下这里是空的：plan 入参对齐上游、atlas 增补页都做完之后，manifest 引用的每个文件都该有 URL。
-  // 出现缺口只有两个来由 —— plan 输入没跟上上游版本（见上面的 dataExtras/localTokenSpines），或者 atlas 里
-  // 列了模型索引没有的页（见 addExtraAtlasPages）。剩下的写进索引的 missing 字段并排除出下载列表
+  // 缺少来源的条目保留在 missing 中，正式构建必须通过严格检查。
   // （客户端请求这些路径时回源），STRONGHOLD_ASSET_INDEX_STRICT=1 可在本地把这类情况变回硬失败。
   if (missing.length) {
     const head = missing.slice(0, 10).join(', ');
@@ -153,7 +164,7 @@ async function main(argv) {
     }
   }
 
-  if (process.env.STRONGHOLD_VERIFY_ASSET_SIZES === '1') await verifySizes(files, mirrorUrl);
+  if (process.env.STRONGHOLD_VERIFY_ASSET_SIZES === '1') await verifySizes(files);
   const totalBytes = files.reduce((sum, f) => sum + (f.bytes || 0), 0);
 
   await mkdir(dirname(out), { recursive: true });
@@ -225,7 +236,7 @@ async function fetchFirstText(urls, mirrorUrl) {
  * in order with the same raw→jsDelivr mirror the client uses. A file whose URLs all fail keeps what it already had —
  * the ledger/plan value, or `bytes` undefined if it had none.
  */
-async function verifySizes(files, mirrorUrl) {
+async function verifySizes(files) {
   const concurrency = Math.max(1, Math.min(32, Number(process.env.STRONGHOLD_VERIFY_SIZE_CONCURRENCY) || 16));
   let next = 0;
   let confirmed = 0;
@@ -237,7 +248,7 @@ async function verifySizes(files, mirrorUrl) {
     for (let i = next++; i < files.length; i = next++) {
       const file = files[i];
       const before = file.bytes;
-      const size = await headContentLength(file.urls, mirrorUrl);
+      const size = await headContentLength(file.urls);
       if (!size) {
         if (before === undefined) unknown++; else kept++;
         continue;
@@ -257,29 +268,27 @@ async function verifySizes(files, mirrorUrl) {
 }
 
 /** Content-Length of the first URL that answers a HEAD request, or null. */
-async function headContentLength(urls, mirrorUrl) {
-  for (const url of urls) {
-    for (const src of [url, mirrorUrl(url)].filter(Boolean)) {
-      for (let attempt = 1; attempt <= 3; attempt++) {
-        try {
-          // 必须显式要 identity：Node 的 fetch 默认带 accept-encoding: gzip，这时响应里的 Content-Length
-          // 是压缩后大小（文本类 atlas 只有真实大小的约 1/4），直接当成文件大小会写错。
-          const res = await fetch(src, {
-            method: 'HEAD',
-            headers: { 'accept-encoding': 'identity' },
-            signal: AbortSignal.timeout(30000),
-          });
-          if (!res.ok) throw new Error(`HTTP ${res.status}`);
-          // 服务器若无视 identity 仍然压缩，Content-Length 不等于实体大小：宁可留空，也不能写错。
-          const encoding = res.headers.get('content-encoding');
-          if (encoding) throw new Error(`compressed despite identity: ${encoding}`);
-          const length = Number(res.headers.get('content-length'));
-          if (Number.isFinite(length) && length > 0) return length;
-          throw new Error('no content-length');
-        } catch (e) {
-          if (attempt === 3) break;
-          await new Promise((resolve) => setTimeout(resolve, 400 * attempt));
-        }
+async function headContentLength(urls) {
+  for (const src of urls) {
+    for (let attempt = 1; attempt <= 3; attempt++) {
+      try {
+        // 必须显式要 identity：Node 的 fetch 默认带 accept-encoding: gzip，这时响应里的 Content-Length
+        // 是压缩后大小（文本类 atlas 只有真实大小的约 1/4），直接当成文件大小会写错。
+        const res = await fetch(src, {
+          method: 'HEAD',
+          headers: { 'accept-encoding': 'identity' },
+          signal: AbortSignal.timeout(30000),
+        });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        // 服务器若无视 identity 仍然压缩，Content-Length 不等于实体大小：宁可留空，也不能写错。
+        const encoding = res.headers.get('content-encoding');
+        if (encoding) throw new Error(`compressed despite identity: ${encoding}`);
+        const length = Number(res.headers.get('content-length'));
+        if (Number.isFinite(length) && length > 0) return length;
+        throw new Error('no content-length');
+      } catch (e) {
+        if (attempt === 3) break;
+        await new Promise((resolve) => setTimeout(resolve, 400 * attempt));
       }
     }
   }

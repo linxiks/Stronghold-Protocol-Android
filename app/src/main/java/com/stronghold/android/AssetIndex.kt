@@ -1,7 +1,10 @@
 package com.stronghold.android
 
 import android.content.Context
+import android.util.Log
 import org.json.JSONObject
+import java.io.File
+import java.net.URI
 import java.net.URLDecoder
 import java.util.Base64
 
@@ -25,6 +28,25 @@ internal class AssetIndex(val manifestHash: String, val files: List<AssetFile>) 
     val byRel: Map<String, AssetFile> = files.associateBy { it.rel }
     val totalBytes: Long = files.sumOf { it.bytes ?: 0L }
 
+    // 只允许覆盖已有网络资源的地址。文件路径、类型、内联内容和大小始终由 APK 决定。
+    private fun applySources(changes: JSONObject): AssetIndex {
+        val updated = files.map { file ->
+            if (!changes.has(file.rel)) return@map file
+            val array = changes.getJSONArray(file.rel)
+            require(array.length() > 0 && !file.urls.first().startsWith("data:"))
+            val urls = List(array.length()) { i ->
+                val url = array.getString(i)
+                val uri = URI(url)
+                require(uri.scheme == "https" && uri.rawAuthority in setOf(
+                    "raw.githubusercontent.com", "cdn.jsdelivr.net", "web.hycdn.cn"
+                )) { "不支持的资源地址：$url" }
+                url
+            }
+            file.copy(urls = urls)
+        }
+        return AssetIndex(manifestHash, updated)
+    }
+
     companion object {
         private const val FILE_NAME = "asset-index.json"
 
@@ -37,8 +59,47 @@ internal class AssetIndex(val manifestHash: String, val files: List<AssetFile>) 
             synchronized(this) {
                 cached?.let { return it }
                 val text = context.applicationContext.assets.open(FILE_NAME).bufferedReader().use { it.readText() }
-                return parse(text).also { cached = it }
+                val base = parse(text)
+                val patch = patchFile(context, base)
+                val current = if (!patch.isFile) base else try {
+                    base.applySources(JSONObject(patch.readText()))
+                } catch (e: Exception) {
+                    Log.w("AssetIndex", "下载地址缓存无法读取，使用内置索引", e)
+                    base
+                }
+                cached = current
+                return current
             }
+        }
+
+        private fun patchFile(context: Context, base: AssetIndex) =
+            File(context.filesDir, "sources-${BuildConfig.UPSTREAM_VERSION}-${base.manifestHash}.json")
+
+        @Synchronized
+        fun updateSources(context: Context, text: String): Int {
+            val base = context.assets.open(FILE_NAME).bufferedReader().use { parse(it.readText()) }
+            val remote = JSONObject(text)
+            require(remote.getInt("version") == 1 && remote.getString("manifestHash") == base.manifestHash) {
+                "资源索引版本不匹配"
+            }
+            val files = remote.getJSONArray("files")
+            require(files.length() == base.files.size) { "资源清单不完整" }
+            val changes = JSONObject()
+            for ((i, file) in base.files.withIndex()) {
+                val item = files.getJSONObject(i)
+                require(item.getString("rel") == file.rel) { "资源清单与本机不一致" }
+                val urls = item.getJSONArray("urls")
+                if (urls.length() != file.urls.size || file.urls.indices.any { urls.getString(it) != file.urls[it] }) {
+                    changes.put(file.rel, urls)
+                }
+            }
+            val next = base.applySources(changes)
+            val target = patchFile(context, base)
+            val temp = File(context.filesDir, "sources.tmp")
+            temp.writeText(changes.toString())
+            check(temp.renameTo(target)) { "保存索引失败" }
+            cached = next
+            return changes.length()
         }
 
         private fun parse(text: String): AssetIndex {
@@ -59,15 +120,6 @@ internal class AssetIndex(val manifestHash: String, val files: List<AssetFile>) 
             return AssetIndex(root.getString("manifestHash"), files)
         }
     }
-}
-
-private val RAW_URL = Regex("^https://raw\\.githubusercontent\\.com/([^/]+)/([^/]+)/([^/]+)/(.+)$")
-
-/** 照搬上游 tools/assets/sources.mjs 的 mirrorUrl：raw.githubusercontent.com → jsDelivr；ArknightsAssets 的 voice 分支没有镜像。 */
-internal fun mirrorUrl(url: String): String? {
-    val (owner, repo, branch, path) = RAW_URL.matchEntire(url)?.destructured ?: return null
-    if (owner == "ArknightsAssets" && branch == "voice") return null
-    return "https://cdn.jsdelivr.net/gh/$owner/$repo@$branch/$path"
 }
 
 /** 上游统计页的素材使用 data: URL；在设备上直接解码，不交给 HTTP 下载器。 */

@@ -38,7 +38,7 @@ Windows 判为无效程序，报 os error 193）。
 当前开发机的 Android Studio SDK 位于 `D:\skyan\env\android-sdk-windows`（见 Android Studio 配置的
 `android.sdk.path`）；PowerShell 本地构建前需设置 `$env:ANDROID_HOME` / `$env:ANDROID_SDK_ROOT` 为该路径。
 CI 由 `android-actions/setup-android` 安装并配置 SDK。PowerShell 传含点号的 Gradle 属性时，将整个
-`-Pstronghold.sourceDir=.upstream-v0.3.1` 参数加引号。
+`-Pstronghold.sourceDir=.upstream-v0.4.2` 参数加引号。
 
 ### 步骤 0 — 拉取上游并确认版本
 
@@ -106,7 +106,7 @@ node tools/prepare-upstream.mjs ../Stronghold-Protocol
 
 ```bash
 ./gradlew.bat --no-daemon --stacktrace :app:assembleDebug
-# 上游 clone 位于本仓库内时可加 '-Pstronghold.sourceDir=.upstream-v0.3.1'
+# 上游 clone 位于本仓库内时可加 '-Pstronghold.sourceDir=.upstream-v0.4.2'
 ```
 
 ### 步骤 5 — 校验 APK 内容
@@ -147,7 +147,7 @@ git push origin master && git push origin vX.Y.Z
 - **`gradlew` 报 os error 193**：Windows 下用 `gradlew.bat`。
 - **索引 `bytes` 与上次不同**：多半是 `.cache/assets-ledger.json` 更新所致（本机跑过 fetch-assets 后才有），
   与上游版本无关；CI 用 `STRONGHOLD_VERIFY_ASSET_SIZES=1` 会逐个以源站 Content-Length 校正。
-- **`missing` 非 0**：说明 plan 入参没跟上上游版本（`dataExtras` / `localTokenSpines`）或 atlas 多出页面。
+- **`missing` 非 0**：说明 plan 入参没跟上上游版本（`presentationUnion` / `seasonMusicSpec`）或 atlas 多出页面。
   CI 里 `STRONGHOLD_ASSET_INDEX_STRICT=1` 可把这种情况变回硬失败。
 - **上游新增的启动期校验**（如 0.2.1 的 `server/update.js`）：只在安装目录存在 `UPDATE.json` 时才生效，
   runtime zip 不含它，`applyPendingUpdate` 返回 `none`，不影响 Android 启动。
@@ -184,3 +184,12 @@ UnityPy 现场解包，所以：
 上游服务端会直接导入 `tools/assets/` 中的模块。`packageStrongholdRuntime` 必须把整个目录放进 `assets/stronghold-runtime.zip`；版本升级时还要检查上游新增的启动期导入。遗漏时，点击运行会在 prepare 后报 `ERR_MODULE_NOT_FOUND` 并退出。发布工作流的 `Verify APK` 步骤会核验关键模块。
 
 发布标签必须与内置上游 `package.json` 的版本一致。修订同版本 Android 产物时，应核对现有 Release 的 APK、美术包和标签所指向的提交。
+
+## 同步同版本资源地址
+
+发布工作流从 APK 提取 `assets/asset-index.json`，作为 `asset-index.json` 和 APK 一起发布。
+修复地址时可单独替换同一版本 Release 里的索引。保持 manifestHash、文件数量和排序不变。
+用户在「游戏资源 → 高级管理 → 同步下载地址」手动拉取。仅网络地址可变，支持 HTTPS 的
+raw.githubusercontent.com、cdn.jsdelivr.net 和 web.hycdn.cn。同步失败保留当前地址。
+已下载的文件如需检查内容变化，先点「检查更新」，再点「一键补齐全部资源」。
+只使用外部服务器时，可从高级管理单独下载基础资源，跳过本地美术包。

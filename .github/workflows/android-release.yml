@@ -26,7 +26,7 @@ permissions:
 
 env:
   UPSTREAM_REPO: https://github.com/sganggs/Stronghold-Protocol.git
-  UPSTREAM_REF_DEFAULT: b3deebdae4a92642c007d217a1a4573e5d3612c5
+  UPSTREAM_REF_DEFAULT: 41776f6cc7b644a809ea5133502fdd92b9baf5cc
 
 jobs:
   release:
@@ -213,6 +213,7 @@ jobs:
           sdk="${ANDROID_SDK_ROOT:-$ANDROID_HOME}"
           apksigner=$(find "$sdk/build-tools" -type f -name apksigner | sort -V | tail -1)
           "$apksigner" verify --print-certs "$apk"
+          unzip -p "$apk" assets/asset-index.json > asset-index.json
           cp "$apk" "stronghold-${VERSION_NAME}.apk"
           # 美术包必须带上客户端要读的清单，否则装了也看不到场景。
           unzip -l "$LOCAL_ART_NAME" | grep -q 'data/local-assets.json' || { echo "::error::$LOCAL_ART_NAME 缺少 data/local-assets.json"; exit 1; }
@@ -224,6 +225,7 @@ jobs:
         with:
           name: stronghold-apk
           path: |
+            asset-index.json
             stronghold-*.apk
             stronghold-local-art-*.zip
           if-no-files-found: error
@@ -240,7 +242,7 @@ jobs:
           asset="stronghold-${VERSION_NAME}.apk"
           art="stronghold-local-art-${LOCAL_ART_VERSION}.zip"
           if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" "$asset" "$art" --clobber
+            gh release upload "$TAG" "$asset" "$art" asset-index.json --clobber
           else
-            gh release create "$TAG" "$asset" "$art" --title "$TAG" --generate-notes --verify-tag
+            gh release create "$TAG" "$asset" "$art" asset-index.json --title "$TAG" --generate-notes --verify-tag
           fi

@@ -37,6 +37,8 @@ internal class AssetPanel(
 ) {
     private lateinit var statusText: TextView
     private lateinit var progress: ProgressBar
+    private lateinit var allButton: Button
+    private lateinit var indexButton: Button
     private lateinit var downloadButton: Button
     private lateinit var importButton: Button
     private lateinit var checkButton: Button
@@ -93,6 +95,17 @@ internal class AssetPanel(
         }
         root.addView(progress, LinearLayout.LayoutParams(MATCH_PARENT, activity.dp(3)).apply { topMargin = activity.dp(6) })
 
+        allButton = actionButton {
+            if (artState is LocalArtState.Running) LocalArt.cancel()
+            else if (taskState is TaskState.Running) AssetTasks.cancel()
+            else confirm("一键补齐", "下载缺失、损坏和已检测到更新的基础资源，并准备本地美术包。建议在 Wi-Fi 下操作。", "补齐", {
+                if (!AssetTasks.startDownload(activity, force = false, includeArt = true)) toast("已有任务在进行")
+            })
+        }.apply { text = "一键补齐全部资源" }
+        root.addView(allButton, LinearLayout.LayoutParams(MATCH_PARENT, activity.dp(36)).apply { topMargin = activity.dp(8) })
+        indexButton = actionButton {
+            if (!AssetTasks.startIndexUpdate(activity)) toast("已有任务在进行")
+        }.apply { text = "同步下载地址" }
         downloadButton = actionButton { downloadAction() }
         importButton = actionButton { onPickArchive() }.apply { text = "导入资源包" }
         checkButton = actionButton { checkAction() }
@@ -110,11 +123,17 @@ internal class AssetPanel(
                 })
             }
         }
-        root.addView(buttons, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = activity.dp(8) })
-
+        buttons.addView(indexButton, LinearLayout.LayoutParams(MATCH_PARENT, activity.dp(36)).apply { topMargin = activity.dp(8) })
+        buttons.visibility = View.GONE
+        val advanced = actionButton {
+            val show = buttons.visibility == View.GONE
+            buttons.visibility = if (show) View.VISIBLE else View.GONE
+        }.apply { text = "高级管理" }
+        root.addView(advanced, LinearLayout.LayoutParams(MATCH_PARENT, activity.dp(36)).apply { topMargin = activity.dp(8) })
         artButton = actionButton { artAction() }.apply { text = "本地美术包" }
-        root.addView(artButton, LinearLayout.LayoutParams(MATCH_PARENT, activity.dp(36)).apply { topMargin = activity.dp(8) })
+        buttons.addView(artButton, LinearLayout.LayoutParams(MATCH_PARENT, activity.dp(36)).apply { topMargin = activity.dp(8) })
 
+        root.addView(buttons, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = activity.dp(8) })
         artText = activity.styledText("", 12f, Palette.TEXT_LO).apply { maxLines = 3 }
         root.addView(artText, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { topMargin = activity.dp(6) })
 
@@ -287,6 +306,10 @@ internal class AssetPanel(
     private fun render() {
         if (disposed || !::statusText.isInitialized) return
         val state = taskState
+        val busy = importing || state is TaskState.Running || artState is LocalArtState.Running
+        setEnabled(indexButton, !busy)
+        setEnabled(allButton, !importing && summary != null)
+        allButton.text = if (busy && !importing) "取消任务" else "一键补齐全部资源"
         when {
             artState is LocalArtState.Running -> renderArtRunning(artState as LocalArtState.Running)
             state is TaskState.Running -> renderRunning(state)
@@ -319,6 +342,7 @@ internal class AssetPanel(
             showProgress(indeterminate = true)
         }
         statusText.text = if (state.cancelling) "正在取消，停止进行中的请求…" else when (state.kind) {
+            TaskKind.INDEX -> "正在同步当前版本的下载地址…"
             TaskKind.CHECK -> "检查更新 ${state.done}/${state.total}"
             TaskKind.EXPORT -> "导出中 ${state.done}/${state.total} · ${formatMb(state.bytes)}"
             TaskKind.DOWNLOAD, TaskKind.UPDATE -> buildString {
@@ -342,12 +366,16 @@ internal class AssetPanel(
         }
 
         val check = store.lastCheck()
-        val complete = total > 0 && summary.present == total
+        val complete = total > 0 && summary.ready == total
 
+        if (complete && check?.changed.isNullOrEmpty() && LocalArt.status(activity).phase == LocalArt.Phase.INSTALLED) {
+            allButton.text = "全部资源已就绪"
+            setEnabled(allButton, false)
+        }
         downloadButton.text = when {
-            complete -> "重新下载"
-            summary.present > 0 -> "继续下载"
-            else -> "下载"
+            complete -> "重下基础资源"
+            summary.present > 0 -> "补齐基础资源"
+            else -> "下载基础资源"
         }
         downloadAction = if (complete) {
             {
@@ -388,7 +416,7 @@ internal class AssetPanel(
         setEnabled(exportButton, complete)
 
         val firstLine = if (summary.present > 0) {
-            "已下载 ${summary.present}/$total 个文件 · ${formatMb(summary.bytes)}"
+            "已就绪 ${summary.ready}/$total 个文件 · ${formatMb(summary.bytes)}"
         } else {
             "未安装 · 本地模式会显示占位画面"
         }
@@ -478,7 +506,7 @@ internal class AssetPanel(
         val force: Boolean
         when (status.phase) {
             LocalArt.Phase.INSTALLED -> {
-                message = "将重新下载并覆盖已安装的本地美术包（$what，约 65 MB）。"
+                message = "将重新下载并覆盖已安装的本地美术包（$what）。"
                 positive = "重新下载"
                 force = true
             }
@@ -488,7 +516,7 @@ internal class AssetPanel(
                 force = false
             }
             LocalArt.Phase.ABSENT -> {
-                message = "将从本项目的 release 下载本地美术包（$what，约 157 MB），解到本机运行时目录。\n\n${LocalArt.url()}"
+                message = "将从本项目的 release 下载本地美术包（$what），解到本机运行时目录。\n\n${LocalArt.url()}"
                 positive = "下载"
                 force = false
             }

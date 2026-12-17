@@ -177,9 +177,12 @@ val generateStrongholdAssetIndex by tasks.registering(Exec::class) {
     val script = rootProject.file("tools/build-asset-index.mjs")
     val output = strongholdAssetIndexDir.map { it.file("asset-index.json") }
     inputs.file(script)
+    inputs.property("strictIndex", System.getenv("STRONGHOLD_ASSET_INDEX_STRICT") == "1")
+    inputs.property("verifySizes", System.getenv("STRONGHOLD_VERIFY_ASSET_SIZES") == "1")
+    inputs.files(fileTree(strongholdSource.resolve(".cache")) { include("gamedata@*/excel/audio_data.json") })
     inputs.files(
         listOf(
-            "data/assets.json", "data/enemies.json", "data/tokens.json", "data/bosses.json",
+            "shared/versions.js", ".cache/gamedata/excel/charword_table.json",
             "docs/research/03-operators.json", "docs/research/05-enemies.json",
             "docs/research/05-maps.json", "docs/research/07-assets.json",
             ".cache/assets-ledger.json", ".cache/gamedata/excel/audio_data.json",
@@ -187,6 +190,7 @@ val generateStrongholdAssetIndex by tasks.registering(Exec::class) {
             "public/assets/local/fx/index.json",
         ).map(strongholdSource::resolve)
     )
+    inputs.files(fileTree(strongholdSource.resolve("data")) { include("**/*.json") })
     inputs.files(fileTree(strongholdSource.resolve("tools/assets")))
     outputs.file(output)
     commandLine("node", script.absolutePath, strongholdSource.absolutePath, output.get().asFile.absolutePath)

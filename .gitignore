@@ -4,6 +4,7 @@
 build/
 .upstream-v0.3.0/
 .upstream-v0.3.1/
+.upstream-v0.4.2/
 .npm-cache/
 !gradle/wrapper/gradle-wrapper.jar
 

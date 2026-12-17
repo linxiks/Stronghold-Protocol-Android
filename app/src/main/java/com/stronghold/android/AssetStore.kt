@@ -24,7 +24,18 @@ internal data class CheckResult(
     val unknown: Int,
 )
 
-internal data class AssetSummary(val present: Int, val bytes: Long)
+internal data class AssetSummary(val present: Int, val bytes: Long, val ready: Int)
+
+// 统计和下载使用同一规则。导入包没有下载账本，atlas 在本地会被改写。
+internal fun AssetFile.availableBytes(root: File, entry: LedgerEntry?, pack: AssetSource?): Long {
+    val target = File(root, rel)
+    val length = target.length()
+    if (!target.isFile || length == 0L) return (pack?.size(rel) ?: 0L).coerceAtLeast(0L)
+    if (entry == null) return 0L
+    if (urls.first().startsWith("data:") && urls.first() != entry.url) return 0L
+    if (entry.bytes == length) return length
+    return if (kind == AssetKind.ATLAS && isValidPayload(kind, target.readBytes())) length else 0L
+}
 
 /**
  * 游戏资源的本地状态。下载的文件放在 filesDir/stronghold-assets（不在运行时目录内，APK 更新不会清掉），
@@ -53,6 +64,7 @@ internal class AssetStore(context: Context) {
         val raw = prefs.getString(KEY_CHECK, null) ?: return null
         return try {
             val o = JSONObject(raw)
+            if (o.optString("version") != BuildConfig.UPSTREAM_VERSION) return null
             val changed = o.getJSONArray("changed")
             val added = o.optJSONArray("added")
             CheckResult(
@@ -76,6 +88,7 @@ internal class AssetStore(context: Context) {
             return
         }
         val json = JSONObject()
+            .put("version", BuildConfig.UPSTREAM_VERSION)
             .put("checkedAt", result.checkedAt)
             .put("changed", JSONArray(result.changed))
             .put("added", JSONArray(result.added))
@@ -92,17 +105,20 @@ internal class AssetStore(context: Context) {
     fun summary(index: AssetIndex, includeImportPack: Boolean = true): AssetSummary {
         val pack = if (includeImportPack) importSource() else null
         try {
+            val ledger = readLedger()
+            var ready = 0
             var present = 0
             var bytes = 0L
             for (file in index.files) {
-                val length = File(filesRoot, file.rel).length()
-                val size = if (length > 0) length else pack?.size(file.rel) ?: -1L
+                val available = file.availableBytes(filesRoot, ledger[file.rel], pack)
+                if (available > 0) ready++
+                val size = if (available > 0) available else File(filesRoot, file.rel).length()
                 if (size > 0) {
                     present++
                     bytes += size
                 }
             }
-            return AssetSummary(present, bytes)
+            return AssetSummary(present, bytes, ready)
         } finally {
             pack?.close()
         }
